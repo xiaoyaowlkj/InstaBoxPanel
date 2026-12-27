@@ -37,7 +37,7 @@ async function fixture() {
   const telegramCalls: string[] = [];
   const telegramPayloads: { method: string; body: any }[] = [];
   const operations = new Map<string, any>();
-  const control = { loseReply: false, failResume: false, failTelegram: false, failList: false, failMachine: '', webhookSecret: '', machineHook: undefined as (() => Promise<void>) | undefined };
+  const control = { loseReply: false, failResume: false, failTelegram: false, failList: false, failMachine: '', failLease: false, webhookSecret: '', machineHook: undefined as (() => Promise<void>) | undefined };
   const fetcher: Fetcher = async (input, init = {}) => {
     const url = new URL(String(input)), requestHeaders = new Headers(init.headers);
     if (url.hostname === 'api.telegram.org') {
@@ -67,12 +67,17 @@ async function fixture() {
       const operation = [...operations.values()].find(value => value.id === url.pathname.split('/').pop());
       assert.ok(operation);
       const current = machines.get(operation.machineId)!;
-      current.state = operation.type === 'resume' ? 'running' : 'suspended'; current.operationId = null;
+      current.state = ['resume', 'start'].includes(operation.type) ? 'running' : operation.type === 'stop' ? 'stopped' : 'suspended'; current.operationId = null;
       operation.state = 'succeeded';
       return Response.json({ ...operation, machine: current });
     }
     const machineId = url.pathname.split('/')[3], current = machines.get(machineId);
     if (!current) return Response.json({ error: { code: 'not_found' } }, { status: 404 });
+    if (url.pathname.includes('/activity-leases/')) {
+      if (init.method === 'PUT') assert.equal(JSON.parse(String(init.body)).ttlSeconds, 180);
+      if (control.failLease) { control.failLease = false; return Response.json({ error: { code: 'insufficient_scope' } }, { status: 403 }); }
+      return Response.json({ ok: true });
+    }
     if (init.method === 'POST') {
       if (control.failResume && url.pathname.endsWith('/resume')) {
         control.failResume = false;
@@ -82,7 +87,7 @@ async function fixture() {
       if (!operation) {
         operation = { id: 'operation-' + operations.size, machineId, type: url.pathname.split('/').pop(), state: 'queued' };
         operations.set(idempotency!, operation);
-        current.state = operation.type === 'resume' ? 'resuming' : 'suspending'; current.operationId = operation.id;
+        current.state = operation.type === 'resume' ? 'resuming' : operation.type === 'start' ? 'starting' : operation.type === 'stop' ? 'stopping' : 'suspending'; current.operationId = operation.id;
       }
       if (control.loseReply) { control.loseReply = false; throw new Error('Response lost after acceptance'); }
       return Response.json(operation, { status: 202 });
@@ -163,17 +168,20 @@ test('keepalive runs with only D1, automatically managed keys, state checks and 
       await db.prepare("UPDATE insb_keepalive SET mode='off'").run();
       for (let index = 0; index < 5; index++) assert.equal((await setPolicy('machine-' + index)).status, 200);
     });
-    await context.test('only suspended machines resume, duplicate cron events do not repeat effects, and failures stay isolated', async () => {
+    await context.test('running machines renew leases, suspended resume, stopped start, duplicate cron events do not repeat effects, and failures stay isolated', async () => {
       machines.get('machine-1')!.state = 'suspended';
       machines.get('machine-2')!.state = 'stopped';
       machines.get('machine-3')!.state = 'resuming';
       control.failMachine = 'machine-4';
       const tick = Date.now();
       await Promise.all([runAutomation(env, tick, fixtureState.fetcher), runAutomation(env, tick, fixtureState.fetcher)]);
-      assert.equal(operations.size, 1);
-      assert.deepEqual(calls.filter(value => value.method === 'POST').map(value => value.path), ['/v1/machines/machine-1/resume']);
+      assert.equal(operations.size, 2);
+      assert.deepEqual(calls.filter(value => value.method === 'POST').map(value => value.path).sort(),
+        ['/v1/machines/machine-1/resume', '/v1/machines/machine-2/start']);
+      assert.deepEqual(calls.filter(value => value.method === 'PUT').map(value => value.path),
+        ['/v1/machines/machine-0/activity-leases/panel-keepalive']);
       const audit = (await call('/api/actions')).body.actions;
-      assert.equal(audit.length, 1); assert.equal(audit[0].source, 'keepalive');
+      assert.equal(audit.length, 2); assert.ok(audit.every((action: any) => action.source === 'keepalive'));
       const failed = await db.prepare('SELECT last_error FROM insb_keepalive WHERE machine_id=?').bind('machine-4').first<any>();
       assert.ok(failed.last_error);
       control.failMachine = '';
@@ -215,6 +223,32 @@ test('keepalive runs with only D1, automatically managed keys, state checks and 
       await db.prepare('UPDATE insb_actions SET updated_at=? WHERE id=?').bind(new Date(Date.now() - 360000).toISOString(), failed.id).run();
       await run(); assert.equal(calls.filter(value => value.method === 'POST').length, submissions + 1);
       await run();
+    });
+    await context.test('cooldown machines wait without creating failed actions, then recover after cooldown', async () => {
+      await setPolicy('machine-1');
+      const target = machines.get('machine-1')!;
+      target.state = 'suspended'; target.operationId = null;
+      target.cooldownUntil = new Date(Date.now() + 3600000).toISOString();
+      const submissions = calls.filter(value => value.method === 'POST').length;
+      await run();
+      assert.equal(calls.filter(value => value.method === 'POST').length, submissions);
+      const waiting = await db.prepare("SELECT last_result FROM insb_keepalive WHERE machine_id='machine-1'").first<any>();
+      assert.ok(waiting.last_result.includes('冷却中'));
+      target.cooldownUntil = new Date(Date.now() - 1000).toISOString();
+      await run();
+      assert.equal(calls.filter(value => value.method === 'POST').length, submissions + 1);
+      await run();
+    });
+    await context.test('lease renewal failure is reported without creating a machine action', async () => {
+      await db.prepare("UPDATE insb_keepalive SET mode='off'").run();
+      await setPolicy('machine-0');
+      machines.get('machine-0')!.state = 'running'; machines.get('machine-0')!.operationId = null;
+      control.failLease = true;
+      const effects = operations.size;
+      await run();
+      assert.equal(operations.size, effects);
+      const result = await db.prepare("SELECT last_result,last_error FROM insb_keepalive WHERE machine_id='machine-0'").first<any>();
+      assert.ok(result.last_result.includes('租约续期失败')); assert.ok(result.last_error);
     });
     await context.test('time windows outside the current minute cause no upstream requests', async () => {
       await db.prepare("UPDATE insb_keepalive SET mode='off'").run();
