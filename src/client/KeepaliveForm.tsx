@@ -24,10 +24,10 @@ export default function KeepaliveForm({ row, overview, close, saved }: {
     finally { setBusy(false); }
   }
   return <Modal title={'保活 · ' + row.machine.name} onClose={() => { if (!busy) close(); }}>
-    <p className="dialog-description">每 {overview.intervalMinutes} 分钟检查，暂停时自动恢复。关闭网页后仍然生效。</p>
+    <p className="dialog-description">每 {overview.intervalMinutes} 分钟检查：运行中续活动租约防闲置暂停，暂停时自动恢复，停止时自动启动。关闭网页后仍然生效。</p>
     <form className="account-form keepalive-form" onSubmit={save}>
       <fieldset disabled={busy}><legend className="sr-only">保活模式</legend>
-        {([['off', '不保活', '默认，保持机器原有的自动暂停行为'], ['always', '全天保活', '全天检测并恢复已暂停的机器'], ['windows', '指定时间范围', '每天仅在指定时间窗口内检测和恢复']] as const).map(([value, label, description]) =>
+        {([['off', '不保活', '默认，保持机器原有的自动暂停行为'], ['always', '全天保活', '全天续租约，暂停自动恢复、停止自动启动'], ['windows', '指定时间范围', '每天仅在指定时间窗口内保活']] as const).map(([value, label, description]) =>
           <label className={'keepalive-option' + (mode === value ? ' selected' : '')} key={value}><input type="radio" name="keepalive-mode" value={value} checked={mode === value} onChange={() => setMode(value)}/><span><strong>{label}</strong><small>{description}</small></span></label>)}
       </fieldset>
       {mode !== 'off' && <>
@@ -43,7 +43,7 @@ export default function KeepaliveForm({ row, overview, close, saved }: {
           <button className="button" type="button" disabled={windows.length >= 5} onClick={() => setWindows(current => [...current, { start: '19:00', end: '22:00' }])}><Plus size={15}/>添加时间范围（{windows.length}/5）</button>
           <p className="field-help">支持跨午夜，例如 22:00–06:00；开始时间包含在内，结束时间不包含。窗口外不会主动暂停机器。</p>
         </>}
-        <div className="notice"><HeartPulse size={17}/><span>自动暂停后通常在下一分钟检查时发起恢复，实际恢复还需启动时间。已停止的机器需手动启动；保活开启时，手动暂停也会被下一次检查恢复。最多同时保活 {overview.maxMachines} 台。</span></div>
+        <div className="notice"><HeartPulse size={17}/><span>运行中每分钟续活动租约，避免闲置暂停；已暂停自动恢复，已停止自动启动。撞上最大运行时长冷却期时会等冷却结束再自动拉起。保活开启时，手动暂停或停止也会被下一次检查拉起。最多同时保活 {overview.maxMachines} 台。</span></div>
       </>}
       {current?.lastCheckedAt && <p className="field-help">最近检查：{new Date(current.lastCheckedAt).toLocaleString('zh-CN')} · {current.lastResult}{current.lastError && ' · ' + current.lastError}</p>}
       {error && <div className="notice error" role="alert">{error}</div>}
