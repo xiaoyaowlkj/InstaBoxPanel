@@ -14,6 +14,18 @@ interface PolicyRow {
   last_checked_at: number | null; last_state: string; last_result: string; last_error: string;
 }
 const activeStates = ['submitting', 'queued', 'running', 'unknown'];
+// Renewed every cron minute; a short TTL means the lease lapses on its own
+// within minutes after keepalive is switched off or its window ends.
+const LEASE_TASK_ID = 'panel-keepalive';
+const LEASE_TTL_SECONDS = 180;
+function failureWaitMs(action: ActionRow): number {
+  if (action.error_code === 'machine_cooldown') {
+    const retryAfter = Number(action.phase.replace('cooldown:', ''));
+    return Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 20 * 60000;
+  }
+  if (action.error_code === 'max_run_disabled') return 60 * 60000;
+  return 300000;
+}
 function view(row: PolicyRow): KeepalivePolicy {
   return { machineId: row.machine_id, accountId: row.account_id, machineName: row.machine_name, mode: row.mode,
     timezone: row.timezone, windows: JSON.parse(row.windows_json) as TimeWindow[],
@@ -93,12 +105,32 @@ async function runPolicy(env: KeepaliveEnv, row: PolicyRow, dataKey: string, fet
     } else {
       const machine = await remote.machine(row.machine_id);
       state = machine.state;
-      if (machine.state !== 'suspended' || machine.operationId) {
-        await saveResult(db, row, timestamp, state, machine.state === 'running' ? '运行正常' : machine.state === 'stopped' ? '已停止，等待手动启动' : '当前状态无需恢复');
+      if (machine.operationId || !['running', 'suspended', 'stopped'].includes(machine.state)) {
+        await saveResult(db, row, timestamp, state, machine.state === 'error' ? '运行异常，等待手动处理' : '当前状态无需恢复');
         return;
       }
-      if (action?.state === 'failed' && timestamp - Date.parse(action.updated_at) < 300000) {
-        await saveResult(db, row, timestamp, state, '恢复失败，5 分钟后重试', action.error_message || '');
+      if (machine.state === 'running') {
+        // Hold an official activity lease so the machine does not idle-pause
+        // in the first place, instead of resuming it after every pause.
+        if (!await stillActive(db, row)) return;
+        try {
+          await remote.activityLease(row.machine_id, LEASE_TASK_ID, LEASE_TTL_SECONDS);
+          await saveResult(db, row, timestamp, state, '运行正常，保活租约已续');
+        } catch (error) {
+          await saveResult(db, row, timestamp, state, '运行正常，保活租约续期失败',
+            error instanceof PanelError ? error.message : '活动租约续期失败，暂停后仍会自动恢复。');
+        }
+        return;
+      }
+      const type = machine.state === 'suspended' ? 'resume' : 'start';
+      const cooldownUntil = machine.cooldownUntil ? Date.parse(machine.cooldownUntil) : 0;
+      if (cooldownUntil > timestamp) {
+        await saveResult(db, row, timestamp, state,
+          '冷却中，' + new Date(cooldownUntil).toLocaleString('zh-CN', { timeZone: row.timezone }) + ' 后自动' + (type === 'resume' ? '恢复' : '启动'));
+        return;
+      }
+      if (action?.state === 'failed' && action.type === type && timestamp - Date.parse(action.updated_at) < failureWaitMs(action)) {
+        await saveResult(db, row, timestamp, state, '自动' + (type === 'resume' ? '恢复' : '启动') + '失败，等待重试', action.error_message || '');
         return;
       }
       const pending = await db.prepare("SELECT id FROM insb_actions WHERE machine_id=? AND state IN ('submitting','queued','running','unknown') LIMIT 1").bind(row.machine_id).first();
@@ -107,10 +139,10 @@ async function runPolicy(env: KeepaliveEnv, row: PolicyRow, dataKey: string, fet
       const requestId = crypto.randomUUID(), stamp = new Date(timestamp).toISOString();
       const claimed = await db.batch([
         db.prepare(`INSERT INTO insb_actions (id,account_id,machine_id,machine_name,type,state,created_at,updated_at)
-          SELECT ?,k.account_id,k.machine_id,k.machine_name,'resume','submitting',?,? FROM insb_keepalive k
+          SELECT ?,k.account_id,k.machine_id,k.machine_name,?,'submitting',?,? FROM insb_keepalive k
           JOIN insb_accounts a ON a.id=k.account_id WHERE k.machine_id=? AND k.version=? AND k.mode<>'off'
           AND a.enabled=1 AND a.deleted_at IS NULL AND NOT EXISTS
-          (SELECT id FROM insb_actions WHERE machine_id=k.machine_id AND state IN ('submitting','queued','running','unknown'))`).bind(requestId, stamp, stamp, row.machine_id, row.version),
+          (SELECT id FROM insb_actions WHERE machine_id=k.machine_id AND state IN ('submitting','queued','running','unknown'))`).bind(requestId, type, stamp, stamp, row.machine_id, row.version),
         actionSourceStatement(db, requestId, 'keepalive'),
         db.prepare('UPDATE insb_keepalive SET action_id=? WHERE machine_id=? AND version=? AND EXISTS(SELECT id FROM insb_actions WHERE id=?)')
           .bind(requestId, row.machine_id, row.version, requestId),
@@ -126,13 +158,17 @@ async function runPolicy(env: KeepaliveEnv, row: PolicyRow, dataKey: string, fet
       return;
     }
     try {
-      const operation = await remote.change(row.machine_id, 'resume', 'panel-' + action.id);
+      const operation = await remote.change(row.machine_id, action.type, 'panel-' + action.id);
       await applyOperation(db, action, operation);
-      await saveResult(db, row, timestamp, state, operation.state === 'succeeded' ? '自动恢复已完成' : operation.state === 'failed' ? '自动恢复失败' : '已提交自动恢复');
+      const label = action.type === 'start' ? '自动启动' : '自动恢复';
+      await saveResult(db, row, timestamp, state, operation.state === 'succeeded' ? label + '已完成' : operation.state === 'failed' ? label + '失败' : '已提交' + label);
     } catch (error) {
       const failure = error instanceof PanelError ? error : new PanelError(502, 'submission_uncertain', '恢复结果待确认，将复用原请求重试。', true);
-      await db.prepare("UPDATE insb_actions SET state=?,error_code=?,error_message=?,updated_at=? WHERE id=? AND state IN ('submitting','unknown')")
-        .bind(failure.status >= 500 ? 'unknown' : 'failed', failure.code, failure.message, new Date(timestamp).toISOString(), action.id).run();
+      // Persist the cooldown length in phase so later cron rounds wait it out
+      // instead of creating a fresh failed action every few minutes.
+      const phase = failure.code === 'machine_cooldown' && failure.retryAfter ? 'cooldown:' + failure.retryAfter : action.phase;
+      await db.prepare("UPDATE insb_actions SET state=?,error_code=?,error_message=?,phase=?,updated_at=? WHERE id=? AND state IN ('submitting','unknown')")
+        .bind(failure.status >= 500 ? 'unknown' : 'failed', failure.code, failure.message, phase, new Date(timestamp).toISOString(), action.id).run();
       throw failure;
     }
   } catch (error) {

@@ -15,6 +15,7 @@ export function machineView(raw: unknown): Machine {
     state: m.state as MachineState, operationId: typeof m.operationId === 'string' ? m.operationId : null,
     revision: Number(m.revision) || 0, autoSuspendAfterSeconds: typeof m.autoSuspendAfterSeconds === 'number' ? m.autoSuspendAfterSeconds : null,
     autoSuspendedAt: typeof m.autoSuspendedAt === 'string' ? m.autoSuspendedAt : undefined,
+    cooldownUntil: typeof m.cooldownUntil === 'string' && Number.isFinite(Date.parse(m.cooldownUntil)) ? m.cooldownUntil : null,
     createdAt: typeof m.createdAt === 'string' ? m.createdAt : '', updatedAt: typeof m.updatedAt === 'string' ? m.updatedAt : '',
     spec: { vcpus: Number(m.spec?.vcpus) || 0, memMiB: Number(m.spec?.memMiB) || 0 },
     runtime: { ready: m.runtime?.ready === true,
@@ -48,9 +49,11 @@ export class Instabox {
       const rawCode = data?.error?.code;
       const code = typeof rawCode === 'string' && /^[a-z0-9_]{1,80}$/.test(rawCode) ? rawCode :
         response.status === 401 ? 'invalid_api_key' : response.status === 429 ? 'rate_limited' : 'upstream_error';
-      const retryable = response.status >= 500 || response.status === 429;
+      const retryable = response.status >= 500 || response.status === 429 || code === 'machine_cooldown';
+      const rawRetryAfter = Number(data?.error?.retryAfterSeconds ?? data?.retryAfterSeconds ?? response.headers.get('Retry-After'));
+      const retryAfter = Number.isFinite(rawRetryAfter) && rawRetryAfter > 0 ? Math.ceil(rawRetryAfter) : undefined;
       // Do not expose untrusted upstream messages, headers, or credentials.
-      throw new PanelError(response.status === 401 || response.status === 403 ? 422 : response.status, code, safeUpstreamMessage(code), retryable);
+      throw new PanelError(response.status === 401 || response.status === 403 ? 422 : response.status, code, safeUpstreamMessage(code), retryable, retryAfter);
     }
     return response;
   }
@@ -83,6 +86,15 @@ export class Instabox {
     return this.operationView(await this.request('/v1/machines/' + encodeURIComponent(id) + '/' + type, {
       method: 'POST', headers: { 'Idempotency-Key': idempotencyKey },
     }));
+  }
+  async activityLease(id: string, taskId: string, ttlSeconds: number): Promise<void> {
+    const ttl = Math.round(Math.min(3600, Math.max(30, ttlSeconds)));
+    await this.request('/v1/machines/' + encodeURIComponent(id) + '/activity-leases/' + encodeURIComponent(taskId), {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ttlSeconds: ttl }),
+    });
+  }
+  async releaseActivityLease(id: string, taskId: string): Promise<void> {
+    await this.request('/v1/machines/' + encodeURIComponent(id) + '/activity-leases/' + encodeURIComponent(taskId), { method: 'DELETE' });
   }
   async operation(id: string, wait: number): Promise<UpstreamOperation> {
     return this.operationView(await this.request('/v1/operations/' + encodeURIComponent(id) + '?wait=' + wait + 's', {}, (wait + 8) * 1000));

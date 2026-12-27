@@ -17,6 +17,8 @@ export const upstreamMessages: Record<string, string> = {
   no_capacity: 'InstaBox 暂时没有可用容量，请稍后重试。',
   payment_required: '需要处理 InstaBox 账号的付款或额度问题。',
   machine_not_running: '机器当前不在可执行此操作的状态。',
+  machine_cooldown: '机器处于最大运行时长冷却期，冷却结束后才能恢复或启动。',
+  max_run_disabled: '机器的最大运行时长设置为 0，需先在 InstaBox 修改该设置才能恢复或启动。',
   rate_limited: 'InstaBox 请求频率受限，请稍后重试。',
   desktop_not_running: '桌面尚未运行，请先启动桌面。',
   delete_confirmation_required: '删除确认与快照不匹配，请重新确认。',
